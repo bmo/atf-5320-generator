@@ -1264,8 +1264,17 @@ SHORT BARRELED RIFLE,Daniel Defense,&quot;101 Warfighter Way, Black Creek, GA 31
           <div class="signature-controls">
             <button type="button" id="signature-undo" class="signature-button">Undo</button>
             <button type="button" id="signature-clear" class="signature-button">Clear</button>
+            <label for="signature-upload" class="signature-button">
+              Upload Image
+              <input type="file" id="signature-upload" accept="image/png,image/jpeg" hidden />
+            </label>
           </div>
         </div>
+        <p class="signature-hint">
+          Draw your signature above, or upload a photo or scan of it (PNG or JPG) — its background
+          will be made transparent automatically.
+        </p>
+        <p class="signature-hint signature-upload-error" id="signature-upload-error"></p>
       </fieldset>
 
       <!-- Certification Date -->

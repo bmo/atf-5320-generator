@@ -39,6 +39,7 @@ declare global {
     setParsedItems: (items: ItemData[]) => void;
     getPhotoData: () => string | null;
     getSignatureStrokes: () => Array<Array<{ x: number; y: number }>> | null;
+    getSignatureImageData: () => { dataUrl: string; width: number; height: number } | null;
     photoData: string | null;
   }
 }
@@ -517,6 +518,32 @@ function getCleoWidgetVariant(name: string): string {
     .replace("#field[24]", "#field[22]");
 }
 
+// Helper to decode a data URL (e.g. "data:image/png;base64,....") into raw bytes
+function dataUrlToBytes(dataUrl: string) {
+  const base64Data = dataUrl.split(",")[1];
+  const mimeMatch = dataUrl.match(/^data:([^;]+);/);
+  const mimeType = mimeMatch ? mimeMatch[1] : "application/octet-stream";
+  const binaryString = atob(base64Data);
+  const bytes = new Uint8Array(binaryString.length);
+  for (let i = 0; i < binaryString.length; i++) {
+    bytes[i] = binaryString.charCodeAt(i);
+  }
+  return { bytes, mimeType };
+}
+
+// Helper to load a user-uploaded signature image (already converted to a
+// transparent-background PNG in the browser — see SignatureManager in
+// static/form.js) directly into an mupdf.Image, without any re-encoding.
+async function loadUploadedSignatureImage(dataUrl: string): Promise<mupdf.Image | null> {
+  try {
+    const { bytes } = dataUrlToBytes(dataUrl);
+    return new mupdf.Image(bytes);
+  } catch (error) {
+    console.error("Error loading uploaded signature image:", error);
+    return null;
+  }
+}
+
 // Helper to render signature strokes to a JPEG image via autopen + OffscreenCanvas
 async function renderSignatureImage(
   strokes: Array<Array<{ x: number; y: number }>>
@@ -575,6 +602,15 @@ async function renderSignatureImage(
   }
 }
 
+// Randomize the allowed overflow for an uploaded signature image a bit
+// each time a PDF is generated, so it doesn't look too mechanically
+// identical between generations — somewhere between 50% and 65%.
+function getRandomSignatureOverflowFactor(): number {
+  const MIN_OVERFLOW = 1.5; // 50%
+  const MAX_OVERFLOW = 1.65; // 65%
+  return MIN_OVERFLOW + Math.random() * (MAX_OVERFLOW - MIN_OVERFLOW);
+}
+
 // Helper to render specific pages from a doc into a PDF buffer
 function renderPagesToBuffer(
   doc: mupdf.PDFDocument,
@@ -583,7 +619,17 @@ function renderPagesToBuffer(
   signatureImage: mupdf.Image | null,
   photoPageIndex: number,
   signaturePageIndex: number,
-  signatureRect: mupdf.Rect | null
+  signatureRect: mupdf.Rect | null,
+  // Real width/height aspect ratio of an uploaded signature image, if that's
+  // the signature source. Null when the signature came from the draw pad,
+  // which is always rendered at a fixed 3:1 aspect ratio (see below).
+  signatureImageAspect: number | null = null,
+  // How much an uploaded signature image is allowed to overflow its
+  // designated box (1.6 = up to 60% larger). Ignored for drawn signatures.
+  signatureOverflowFactor: number = 1.575,
+  // Real width/height aspect ratio of the uploaded photo, so it can be
+  // fit to the photo box without being stretched into a square.
+  photoImageAspect: number | null = null
 ): Uint8Array {
   const outputBuffer = new mupdf.Buffer();
   const writer = new mupdf.DocumentWriter(outputBuffer, "pdf", "");
@@ -601,13 +647,33 @@ function renderPagesToBuffer(
     // Draw photo on the first page of each copy
     if (photoImage && pageIndex === photoPageIndex) {
       try {
-        const photoWidth = 144; // 2 inches at 72 DPI
-        const photoHeight = 144;
-        const photoX = 460;
-        const photoY = 300;
+        // The form's photo area is a fixed 2"x2" box. Rather than forcing
+        // the uploaded photo to fill it (which stretches/distorts any
+        // non-square photo), contain-fit it — preserve the real aspect
+        // ratio, shrink to whichever dimension the box constrains, and
+        // center the result within the box so it never exceeds it.
+        const boxWidth = 144; // 2 inches at 72 DPI
+        const boxHeight = 144;
+        const boxX = 460;
+        const boxY = 300;
+
+        let photoWidth = boxWidth;
+        let photoHeight = boxHeight;
+        if (photoImageAspect) {
+          photoHeight = boxHeight;
+          photoWidth = photoHeight * photoImageAspect;
+          if (photoWidth > boxWidth) {
+            photoWidth = boxWidth;
+            photoHeight = photoWidth / photoImageAspect;
+          }
+        }
+
+        const photoX = boxX + (boxWidth - photoWidth) / 2;
+        const photoY = boxY + (boxHeight - photoHeight) / 2;
+
         const matrix: mupdf.Matrix = [photoWidth, 0, 0, photoHeight, photoX, photoY];
         device.fillImage(photoImage, matrix, 1.0);
-        console.log("[PDF] Drew photo on page", pageIndex);
+        console.log("[PDF] Drew photo on page", pageIndex, "rect:", [photoX, photoY, photoWidth, photoHeight]);
       } catch (error) {
         console.error("Error drawing photo:", error);
       }
@@ -616,14 +682,45 @@ function renderPagesToBuffer(
     // Draw signature on the second page of each copy using captured widget rect
     if (signatureImage && pageIndex === signaturePageIndex && signatureRect) {
       try {
-        // Signature image is 1200x400 (3:1 aspect ratio).
-        // Fixed height of 33pt, compute width from 3:1 aspect ratio.
-        const sigImageAspect = 1200 / 400; // 3:1
-        const sigHeight = 33;
-        const sigWidth = sigHeight * sigImageAspect;
-        const sigX = signatureRect[0];
-        // Align the canvas baseline (65% of image) with the PDF signature line
-        const sigY = signatureRect[3] - 0.65 * sigHeight;
+        let sigWidth: number;
+        let sigHeight: number;
+        let sigX: number;
+        let sigY: number;
+
+        if (signatureImageAspect) {
+          // Uploaded signature image: fit it to the form's designated
+          // signature area while preserving its real aspect ratio. A real
+          // signature is often a bit larger than the printed line, so we
+          // allow it to slightly overflow the box rather than squashing or
+          // shrinking it to fit exactly.
+          const rectWidth = signatureRect[2] - signatureRect[0];
+          const rectHeight = signatureRect[3] - signatureRect[1];
+          const maxWidth = rectWidth * signatureOverflowFactor;
+          const maxHeight = rectHeight * signatureOverflowFactor;
+
+          sigHeight = maxHeight;
+          sigWidth = sigHeight * signatureImageAspect;
+          if (sigWidth > maxWidth) {
+            sigWidth = maxWidth;
+            sigHeight = sigWidth / signatureImageAspect;
+          }
+
+          // Left-align to the start of the form's signature line, and sit
+          // the bottom of the signature on that line — any overflow
+          // extends upward/rightward rather than below or before the line.
+          sigX = signatureRect[0];
+          sigY = signatureRect[3] - sigHeight;
+        } else {
+          // Drawn signature: canvas is always rendered at a fixed 3:1 aspect ratio.
+          // Fixed height of 33pt, compute width from 3:1 aspect ratio.
+          const sigImageAspect = 1200 / 400; // 3:1
+          sigHeight = 33;
+          sigWidth = sigHeight * sigImageAspect;
+          sigX = signatureRect[0];
+          // Align the canvas baseline (65% of image) with the PDF signature line
+          sigY = signatureRect[3] - 0.65 * sigHeight;
+        }
+
         const matrix: mupdf.Matrix = [sigWidth, 0, 0, sigHeight, sigX, sigY];
         device.fillImage(signatureImage, matrix, 1.0);
         console.log("[PDF] Drew signature on page", pageIndex, "rect:", [sigX, sigY, sigWidth, sigHeight]);
@@ -657,7 +754,10 @@ async function preparePdfDocument(
 ): Promise<{
   doc: mupdf.PDFDocument;
   photoImage: mupdf.Image | null;
+  photoImageAspect: number | null;
   signatureImage: mupdf.Image | null;
+  signatureImageAspect: number | null;
+  signatureOverflowFactor: number;
   signatureRects: Map<number, mupdf.Rect>;
 }> {
   const response = await fetch(
@@ -790,23 +890,23 @@ async function preparePdfDocument(
   // Load photo image — convert to JPEG first since mupdf can't handle all formats (e.g. WebP)
   const photoDataUrl = window.getPhotoData ? window.getPhotoData() : null;
   let photoImage: mupdf.Image | null = null;
+  let photoImageAspect: number | null = null;
 
   console.log("[PDF] Photo data URL present:", !!photoDataUrl);
   if (photoDataUrl) {
     try {
       // Convert data URL to Blob without fetch (avoids CSP connect-src restrictions)
-      const base64Data = photoDataUrl.split(",")[1];
-      const mimeMatch = photoDataUrl.match(/^data:([^;]+);/);
-      const mimeType = mimeMatch ? mimeMatch[1] : "image/png";
-      const binaryString = atob(base64Data);
-      const rawBytes = new Uint8Array(binaryString.length);
-      for (let i = 0; i < binaryString.length; i++) {
-        rawBytes[i] = binaryString.charCodeAt(i);
-      }
+      const { bytes: rawBytes, mimeType } = dataUrlToBytes(photoDataUrl);
       const photoBlob = new Blob([rawBytes], { type: mimeType });
 
       // Use createImageBitmap (works with any format including WebP, not subject to CSP)
       const bitmap = await createImageBitmap(photoBlob);
+
+      // Capture the real aspect ratio before we lose it, so the photo can
+      // be placed on the form without distorting it into a square.
+      if (bitmap.width > 0 && bitmap.height > 0) {
+        photoImageAspect = bitmap.width / bitmap.height;
+      }
 
       // Draw onto OffscreenCanvas and export as JPEG for mupdf compatibility
       const photoCanvas = new OffscreenCanvas(bitmap.width, bitmap.height);
@@ -820,24 +920,48 @@ async function preparePdfDocument(
       const jpegBytes = new Uint8Array(await jpegBlob.arrayBuffer());
 
       photoImage = new mupdf.Image(jpegBytes);
-      console.log("[PDF] Photo converted to JPEG, size:", jpegBytes.length);
+      console.log("[PDF] Photo converted to JPEG, size:", jpegBytes.length, "aspect:", photoImageAspect);
     } catch (error) {
       console.error("Error loading photo:", error);
     }
   }
 
-  // Load signature image
+  // Load signature image — prefer an uploaded signature image over drawn
+  // strokes when one is present (the UI treats them as mutually exclusive).
+  const signatureImageData = window.getSignatureImageData ? window.getSignatureImageData() : null;
   const signatureStrokes = window.getSignatureStrokes ? window.getSignatureStrokes() : null;
   let signatureImage: mupdf.Image | null = null;
+  let signatureImageAspect: number | null = null;
 
-  console.log("[PDF] Signature strokes present:", !!signatureStrokes, "count:", signatureStrokes?.length ?? 0);
-  if (signatureStrokes && signatureStrokes.length > 0) {
+  console.log(
+    "[PDF] Signature source:",
+    signatureImageData ? "uploaded image" : signatureStrokes && signatureStrokes.length > 0 ? "drawn strokes" : "none"
+  );
+
+  // Each generated PDF gets its own randomized overflow allowance (only
+  // meaningful when the signature is an uploaded image).
+  const signatureOverflowFactor = getRandomSignatureOverflowFactor();
+
+  if (signatureImageData) {
+    signatureImage = await loadUploadedSignatureImage(signatureImageData.dataUrl);
+    if (signatureImage && signatureImageData.width > 0 && signatureImageData.height > 0) {
+      signatureImageAspect = signatureImageData.width / signatureImageData.height;
+    }
+    console.log(
+      "[PDF] Uploaded signature image loaded:",
+      !!signatureImage,
+      "aspect:",
+      signatureImageAspect,
+      "overflow factor:",
+      signatureOverflowFactor
+    );
+  } else if (signatureStrokes && signatureStrokes.length > 0) {
     signatureImage = await renderSignatureImage(signatureStrokes);
-    console.log("[PDF] Signature image created:", !!signatureImage);
+    console.log("[PDF] Drawn signature image created:", !!signatureImage);
   }
 
   console.log("[PDF] Final state - photoImage:", !!photoImage, "signatureImage:", !!signatureImage, "signatureRects:", signatureRects.size);
-  return { doc, photoImage, signatureImage, signatureRects };
+  return { doc, photoImage, photoImageAspect, signatureImage, signatureImageAspect, signatureOverflowFactor, signatureRects };
 }
 
 // Main PDF generation function
@@ -848,7 +972,15 @@ async function generatePDF(): Promise<void> {
     const fieldsToFill = mapFormDataToPdfFields(formData);
 
     console.log("Loading and filling PDF...");
-    const { doc, photoImage, signatureImage, signatureRects } = await preparePdfDocument(fieldsToFill);
+    const {
+      doc,
+      photoImage,
+      photoImageAspect,
+      signatureImage,
+      signatureImageAspect,
+      signatureOverflowFactor,
+      signatureRects,
+    } = await preparePdfDocument(fieldsToFill);
 
     // After page deletion, 4 remaining pages:
     // Pages 0-1 = ATF/RP copy, Pages 2-3 = CLEO copy
@@ -860,8 +992,30 @@ async function generatePDF(): Promise<void> {
 
     const baseFilename = generateBaseFilename(formData);
 
-    const atfBuffer = renderPagesToBuffer(doc, [0, 1], photoImage, signatureImage, 0, 1, rpSigRect);
-    const cleoBuffer = renderPagesToBuffer(doc, [2, 3], photoImage, signatureImage, 2, 3, cleoSigRect);
+    const atfBuffer = renderPagesToBuffer(
+      doc,
+      [0, 1],
+      photoImage,
+      signatureImage,
+      0,
+      1,
+      rpSigRect,
+      signatureImageAspect,
+      signatureOverflowFactor,
+      photoImageAspect
+    );
+    const cleoBuffer = renderPagesToBuffer(
+      doc,
+      [2, 3],
+      photoImage,
+      signatureImage,
+      2,
+      3,
+      cleoSigRect,
+      signatureImageAspect,
+      signatureOverflowFactor,
+      photoImageAspect
+    );
 
     doc.destroy();
 
@@ -999,14 +1153,44 @@ async function generatePDFBuffers(
 
   const fieldsToFill = mapFormDataToPdfFields(effectiveFormData);
 
-  const { doc, photoImage, signatureImage, signatureRects } = await preparePdfDocument(fieldsToFill);
+  const {
+    doc,
+    photoImage,
+    photoImageAspect,
+    signatureImage,
+    signatureImageAspect,
+    signatureOverflowFactor,
+    signatureRects,
+  } = await preparePdfDocument(fieldsToFill);
 
   // After page deletion, 4 remaining pages:
   // Pages 0-1 = ATF/RP copy, Pages 2-3 = CLEO copy
   const rpSigRect = signatureRects.get(1) || null;
   const cleoSigRect = signatureRects.get(5) || null;
-  const atfBuffer = renderPagesToBuffer(doc, [0, 1], photoImage, signatureImage, 0, 1, rpSigRect);
-  const cleoBuffer = renderPagesToBuffer(doc, [2, 3], photoImage, signatureImage, 2, 3, cleoSigRect);
+  const atfBuffer = renderPagesToBuffer(
+    doc,
+    [0, 1],
+    photoImage,
+    signatureImage,
+    0,
+    1,
+    rpSigRect,
+    signatureImageAspect,
+    signatureOverflowFactor,
+    photoImageAspect
+  );
+  const cleoBuffer = renderPagesToBuffer(
+    doc,
+    [2, 3],
+    photoImage,
+    signatureImage,
+    2,
+    3,
+    cleoSigRect,
+    signatureImageAspect,
+    signatureOverflowFactor,
+    photoImageAspect
+  );
 
   const baseFilename = generateBaseFilename(effectiveFormData);
 

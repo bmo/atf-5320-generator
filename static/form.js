@@ -99,19 +99,27 @@ document.addEventListener("DOMContentLoaded", () => {
       if (strokes) {
         data.signature = strokes;
       }
+      const uploadedImage = signatureManager.getUploadedImageData();
+      if (uploadedImage) {
+        data.signatureImage = uploadedImage;
+      }
     }
 
     return data;
   };
 
   const deserializeForm = (data) => {
-    // Restore signature data if present
-    if (data.signature && signatureManager) {
+    // Restore signature data if present. An uploaded image and drawn strokes
+    // are mutually exclusive, so prefer the uploaded image if both are
+    // somehow present.
+    if (data.signatureImage && signatureManager) {
+      signatureManager.setUploadedImage(data.signatureImage);
+    } else if (data.signature && signatureManager) {
       signatureManager.setStrokes(data.signature);
     }
 
     for (const key in data) {
-      if (key === "signature") continue;
+      if (key === "signature" || key === "signatureImage") continue;
       const elements = form.elements[key];
       if (!elements) continue;
 
@@ -821,6 +829,12 @@ document.addEventListener("DOMContentLoaded", () => {
       this.currentStroke = null;
       this.isDrawing = false;
 
+      // An uploaded signature image is mutually exclusive with drawn
+      // strokes — uploading an image clears any strokes, and drawing
+      // clears any uploaded image.
+      this.uploadedImage = null; // { dataUrl, width, height }
+      this.uploadedImageEl = null; // <img> used to paint the preview
+
       this._bindEvents();
       this._drawBaseline();
     }
@@ -844,6 +858,12 @@ document.addEventListener("DOMContentLoaded", () => {
       canvas.addEventListener("pointerdown", (e) => {
         if (e.button && e.button !== 0) return;
         e.preventDefault();
+        if (this.uploadedImage) {
+          // Starting to draw replaces an uploaded signature image.
+          this.uploadedImage = null;
+          this.uploadedImageEl = null;
+          this._renderAllStrokes();
+        }
         canvas.setPointerCapture(e.pointerId);
         this.isDrawing = true;
         const pos = this._getPointerPosition(e);
@@ -960,9 +980,44 @@ document.addEventListener("DOMContentLoaded", () => {
 
     _renderAllStrokes() {
       this._clearRenderCanvas(); // also draws baseline
+      if (this.uploadedImage && this.uploadedImageEl) {
+        this._drawUploadedImagePreview();
+        return;
+      }
       for (const stroke of this.strokes) {
         this._drawSplineStroke(this.renderCtx, stroke);
       }
+    }
+
+    // Draw the uploaded signature image into the preview canvas. Unlike
+    // the generated PDF page (which has no hard edge around the signature
+    // box, so an oversized signature can simply spill onto the blank page
+    // around it — see the OVERFLOW_FACTOR in src/index.ts), this preview
+    // canvas is a fixed-size widget: there's no page margin to spill into,
+    // so we contain-fit the image to the canvas itself rather than trying
+    // to depict the overflow literally (which would just clip off-canvas).
+    _drawUploadedImagePreview() {
+      const { width, height } = this.uploadedImage;
+      if (!width || !height) return;
+
+      const canvasWidth = this.renderCanvas.width;
+      const canvasHeight = this.renderCanvas.height;
+      const aspect = width / height;
+
+      let drawWidth = canvasHeight * aspect;
+      let drawHeight = canvasHeight;
+      if (drawWidth > canvasWidth) {
+        drawWidth = canvasWidth;
+        drawHeight = canvasWidth / aspect;
+      }
+
+      // Left-align to the start of the signature line, and sit the bottom
+      // of the signature on the baseline guide (same anchor used when
+      // drawing on the PDF).
+      const x = 0;
+      const y = canvasHeight * 0.65 - drawHeight;
+
+      this.renderCtx.drawImage(this.uploadedImageEl, x, y, drawWidth, drawHeight);
     }
 
     _dispatchChange() {
@@ -970,7 +1025,13 @@ document.addEventListener("DOMContentLoaded", () => {
     }
 
     undo() {
-      if (this.strokes.length > 0) {
+      if (this.uploadedImage) {
+        // Only one "step" exists for an uploaded image — undo removes it.
+        this.uploadedImage = null;
+        this.uploadedImageEl = null;
+        this._renderAllStrokes();
+        this._dispatchChange();
+      } else if (this.strokes.length > 0) {
         this.strokes.pop();
         this._renderAllStrokes();
         this._dispatchChange();
@@ -981,19 +1042,152 @@ document.addEventListener("DOMContentLoaded", () => {
       this.strokes = [];
       this.currentStroke = null;
       this.isDrawing = false;
+      this.uploadedImage = null;
+      this.uploadedImageEl = null;
       this._clearInputCanvas();
       this._clearRenderCanvas();
       this._dispatchChange();
     }
 
     getStrokes() {
+      if (this.uploadedImage) return null;
       return this.strokes.length > 0 ? this.strokes : null;
     }
 
     setStrokes(strokes) {
+      this.uploadedImage = null;
+      this.uploadedImageEl = null;
       this.strokes = strokes || [];
       this._renderAllStrokes();
     }
+
+    // Returns { dataUrl, width, height } for the uploaded signature image
+    // (already normalized to a transparent-background PNG), or null when
+    // no image is active.
+    getUploadedImageData() {
+      if (!this.uploadedImage) return null;
+      return {
+        dataUrl: this.uploadedImage.dataUrl,
+        width: this.uploadedImage.width,
+        height: this.uploadedImage.height,
+      };
+    }
+
+    // Sets the active signature to an already-processed uploaded image
+    // ({ dataUrl, width, height }), replacing any drawn strokes.
+    async setUploadedImage(imageData) {
+      if (!imageData || !imageData.dataUrl) return;
+
+      const img = new Image();
+      await new Promise((resolve, reject) => {
+        img.onload = resolve;
+        img.onerror = reject;
+        img.src = imageData.dataUrl;
+      });
+
+      this.strokes = [];
+      this.currentStroke = null;
+      this.isDrawing = false;
+      this.uploadedImage = {
+        dataUrl: imageData.dataUrl,
+        width: imageData.width || img.naturalWidth,
+        height: imageData.height || img.naturalHeight,
+      };
+      this.uploadedImageEl = img;
+
+      this._clearInputCanvas();
+      this._renderAllStrokes();
+      this._dispatchChange();
+    }
+  }
+
+  // --- SIGNATURE IMAGE UPLOAD HELPERS ---
+
+  // Downscale very large uploads (e.g. a full-resolution phone photo)
+  // before processing, to keep things fast and keep the stored/generated
+  // PNG a reasonable size.
+  const MAX_SIGNATURE_UPLOAD_DIMENSION = 1600;
+
+  // Make a signature photo/scan's background transparent. Scanned or
+  // photographed signatures usually sit on a fairly uniform paper
+  // background (white, off-white, a lined pad, etc.) — sample it from the
+  // image's corners and make anything close to it transparent, with a
+  // soft-edged threshold so antialiased pen strokes don't get a hard,
+  // jagged cutout.
+  function removeBackgroundToTransparent(ctx, width, height, options = {}) {
+    const { tolerance = 40, softness = 30 } = options;
+    const imageData = ctx.getImageData(0, 0, width, height);
+    const data = imageData.data;
+
+    const corners = [
+      [0, 0],
+      [width - 1, 0],
+      [0, height - 1],
+      [width - 1, height - 1],
+    ];
+    let r = 0;
+    let g = 0;
+    let b = 0;
+    for (const [x, y] of corners) {
+      const i = (y * width + x) * 4;
+      r += data[i];
+      g += data[i + 1];
+      b += data[i + 2];
+    }
+    r /= corners.length;
+    g /= corners.length;
+    b /= corners.length;
+
+    for (let i = 0; i < data.length; i += 4) {
+      const dr = data[i] - r;
+      const dg = data[i + 1] - g;
+      const db = data[i + 2] - b;
+      const distance = Math.sqrt(dr * dr + dg * dg + db * db);
+
+      let alpha;
+      if (distance <= tolerance) {
+        alpha = 0;
+      } else if (distance >= tolerance + softness) {
+        alpha = 255;
+      } else {
+        alpha = Math.round(((distance - tolerance) / softness) * 255);
+      }
+
+      // Never increase an already-transparent pixel's opacity (respects
+      // any alpha channel the source image already had).
+      data[i + 3] = Math.min(data[i + 3], alpha);
+    }
+
+    ctx.putImageData(imageData, 0, 0);
+  }
+
+  // Reads an uploaded PNG/JPG signature file, removes its background, and
+  // returns { dataUrl, width, height } for a transparent-background PNG.
+  async function processSignatureUploadFile(file) {
+    const bitmap = await createImageBitmap(file);
+
+    let { width, height } = bitmap;
+    const longEdge = Math.max(width, height);
+    if (longEdge > MAX_SIGNATURE_UPLOAD_DIMENSION) {
+      const scale = MAX_SIGNATURE_UPLOAD_DIMENSION / longEdge;
+      width = Math.round(width * scale);
+      height = Math.round(height * scale);
+    }
+
+    const canvas = document.createElement("canvas");
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext("2d");
+    ctx.drawImage(bitmap, 0, 0, width, height);
+    bitmap.close();
+
+    removeBackgroundToTransparent(ctx, width, height);
+
+    return {
+      dataUrl: canvas.toDataURL("image/png"),
+      width,
+      height,
+    };
   }
 
   // Initialize signature pad
@@ -1020,9 +1214,41 @@ document.addEventListener("DOMContentLoaded", () => {
     });
   }
 
-  // Expose signature strokes getter for TypeScript
+  // Upload signature image button
+  const signatureUploadInput = document.getElementById("signature-upload");
+  const signatureUploadError = document.getElementById("signature-upload-error");
+
+  if (signatureUploadInput && signatureManager) {
+    signatureUploadInput.addEventListener("change", async (e) => {
+      const file = e.target.files[0];
+      if (!file) return;
+
+      if (signatureUploadError) signatureUploadError.textContent = "";
+
+      try {
+        const processed = await processSignatureUploadFile(file);
+        await signatureManager.setUploadedImage(processed);
+        saveStateToStorage();
+      } catch (error) {
+        console.error("Error processing uploaded signature image:", error);
+        if (signatureUploadError) {
+          signatureUploadError.textContent =
+            "Couldn't process that image. Please try a different PNG or JPG file.";
+        }
+      } finally {
+        // Allow re-selecting the same file later (e.g. after Clear)
+        signatureUploadInput.value = "";
+      }
+    });
+  }
+
+  // Expose signature strokes/image getters for TypeScript
   window.getSignatureStrokes = () => {
     return signatureManager ? signatureManager.getStrokes() : null;
+  };
+
+  window.getSignatureImageData = () => {
+    return signatureManager ? signatureManager.getUploadedImageData() : null;
   };
 
   // --- PHOTO HANDLING ---

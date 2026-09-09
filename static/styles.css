@@ -556,9 +556,11 @@ textarea:disabled {
 }
 
 .photo-preview-area img {
+  /* Match the generated PDF: keep the photo's real aspect ratio and just
+     fit it within the box, rather than cropping/stretching to fill it. */
   max-width: 100%;
   max-height: 100%;
-  object-fit: cover;
+  object-fit: contain;
   width: 100%;
   height: 100%;
 }
@@ -674,6 +676,28 @@ textarea:disabled {
   background-color: #c0c0c0;
 }
 
+label.signature-button {
+  cursor: pointer;
+  display: inline-block;
+  text-align: center;
+}
+
+.signature-hint {
+  font-size: 0.8rem;
+  color: var(--secondary-color);
+  text-transform: none;
+  margin: 0.5rem 0 0;
+}
+
+.signature-upload-error {
+  color: #b00020;
+  min-height: 1em;
+}
+
+.signature-upload-error:empty {
+  display: none;
+}
+
 @media (max-width: 700px) {
   .signature-wrapper {
     flex-direction: column;
@@ -686,6 +710,7 @@ textarea:disabled {
 
   .signature-controls {
     flex-direction: row;
+    flex-wrap: wrap;
   }
 }
 
