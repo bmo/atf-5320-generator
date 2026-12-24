@@ -406,6 +406,12 @@ document.addEventListener("DOMContentLoaded", () => {
 
   // Function to normalize text inputs to uppercase
   const normalizeToUppercase = (element) => {
+    // The CSV paste/template field is data, not a form answer — values
+    // like maker/model names are meant to keep their real casing, and
+    // forcing it upper would also mangle the copyable example template.
+    if (element.id === "csv-text") {
+      return;
+    }
     if (
       element.type === "text" ||
       element.type === "email" ||
@@ -1298,6 +1304,11 @@ document.addEventListener("DOMContentLoaded", () => {
   const csvValidationMessage = document.getElementById("csv-validation-message");
   const generateButton = document.getElementById("generate-pdf");
 
+  // The textarea starts out with a real (selectable/copyable) example CSV
+  // as its content, rather than a placeholder. Capture it so we can still
+  // treat "untouched template" the same as "empty" wherever that matters.
+  const CSV_TEMPLATE = csvTextArea.defaultValue.trim();
+
   // Handle file upload
   csvFileInput.addEventListener("change", (e) => {
     const file = e.target.files[0];
@@ -1313,7 +1324,7 @@ document.addEventListener("DOMContentLoaded", () => {
   // Parse CSV button
   parseCSVButton.addEventListener("click", () => {
     const csvText = csvTextArea.value.trim();
-    if (!csvText) {
+    if (!csvText || csvText === CSV_TEMPLATE) {
       csvValidationMessage.textContent = "Please enter or upload CSV data first.";
       return;
     }
@@ -1398,7 +1409,9 @@ document.addEventListener("DOMContentLoaded", () => {
   // Clear CSV button
   clearCSVButton.addEventListener("click", () => {
     csvFileInput.value = "";
-    csvTextArea.value = "";
+    // Restore the example template rather than leaving the box truly
+    // blank, since that's the field's normal resting state.
+    csvTextArea.value = CSV_TEMPLATE;
     csvPreview.style.display = "none";
     csvValidationMessage.textContent = "";
     window.setParsedItems && window.setParsedItems([]);

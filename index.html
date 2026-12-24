@@ -511,13 +511,16 @@
           </div>
 
           <label for="csv-text">Paste CSV Data</label>
+          <!-- The starting content below is an example template, not a
+               placeholder — it's real, selectable/copyable text so it can
+               be copied as a starting point. See CSV_TEMPLATE in form.js,
+               which treats this exact text as "still just the template". -->
           <textarea
             id="csv-text"
-            placeholder="type,maker_name,maker_address,model,caliber,serial
-SILENCER,SilencerCo,&quot;123 Main St, City, ST 12345&quot;,Omega 36M,7.62MM,ABC123456
-SHORT BARRELED RIFLE,Daniel Defense,&quot;101 Warfighter Way, Black Creek, GA 31308&quot;,DDM4 PDW,5.56MM,DD12345678"
             rows="5"
-          ></textarea>
+          >type,maker_name,maker_address,model,caliber,serial
+SILENCER,SilencerCo,"123 Main St, City, ST 12345",Omega 36M,7.62MM,ABC123456
+SHORT BARRELED RIFLE,Daniel Defense,"101 Warfighter Way, Black Creek, GA 31308",DDM4 PDW,5.56MM,DD12345678</textarea>
 
           <button type="button" id="parse-csv" class="form-button secondary">
             Parse CSV
